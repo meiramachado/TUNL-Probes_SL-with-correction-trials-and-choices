@@ -1,0 +1,318 @@
+# Line 247: update your the prefix name from your csv files
+# Lines 310 and 311: update folder path
+
+import os
+import re
+import pandas as pd
+import numpy as np
+
+# -----------------------------
+# Core event extraction + logic
+# -----------------------------
+def apply_formulas(df):
+    """TUNL event detection with robust correction-loop state and SL locking.
+
+    - Aligns all outcome flags to the preceding 'Display Sample'
+    - Splits outcomes into Regular vs Correction using a global row-by-row state
+    - Locks Separation_Level during correction loops
+    - Creates SL-specific columns ONLY for levels present in the file
+    - Adds event-time (not aligned) Correct/Incorrect per SL: Correct_SL{L}, Incorrect_SL{L}
+    - NEW: Adds aligned per-SL general response column: Response_SL{L} (with Display)
+    """
+    # ---- Output scaffold ----
+    binary_df = pd.DataFrame()
+    binary_df['Time'] = df['Evnt_Time']
+
+    event_columns = [
+        'Display Sample',
+        'Sample Choice',
+        'Choice Stage',
+        'Correct',
+        'Incorrect',
+        'Reward Collected Start ITI',
+    ]
+    for col in event_columns:
+        binary_df[col] = 0
+
+    binary_df['TTL'] = 0
+    binary_df['Separation_Level'] = np.nan
+
+    # Overall performance (no SL split)
+    binary_df['Correct (with Display)'] = 0
+    binary_df['Incorrect (with Display)'] = 0
+    binary_df['Correct in Correction Trial (with Display)'] = 0
+    binary_df['Incorrect in Correction Trial (with Display)'] = 0
+    binary_df['Correct in Regular Trial (with Display)'] = 0
+    binary_df['Incorrect in Regular Trial (with Display)'] = 0
+
+    # ---- First pass: row-wise correction + separation level state ----
+    n = len(df)
+    corr_state = np.zeros(n, dtype=bool)     # True if in correction at row i
+    level_state = np.full(n, np.nan)         # current separation level at row i
+
+    in_correction = False
+    current_level = None
+
+    ENTER_CORR = ('Start Correction Trial', 'Tray Exit Starts Correction Trial')
+    EXIT_CORR  = ('Reset Correction Flag', 'Next trial non corrected Trial', 'Reward Collected Start ITI')
+
+    for i, row in df.iloc[:].iterrows():
+        ev_type = row['Evnt_Name']
+        name = row['Item_Name']
+
+        # TTL detection
+        if ev_type == 'Pulse Output Event' and ('TTL' in str(name) or 'TTL #1' in str(name)):
+            binary_df.at[i, 'TTL'] = 1
+
+        # Stamp basic events at their actual time
+        if ev_type == 'Condition Event' and name in event_columns:
+            binary_df.at[i, name] = 1
+
+        # Enter / Exit correction (respect file order when timestamps tie)
+        if ev_type == 'Condition Event' and name in ENTER_CORR:
+            in_correction = True
+        if ev_type == 'Condition Event' and name in EXIT_CORR:
+            in_correction = False
+
+        corr_state[i] = in_correction
+
+        # Separation level:
+        # Only accept updates when NOT in correction; lock during correction
+        if (ev_type == 'Variable Event' and name == 'Separation_Level'
+                and not pd.isna(row.get('Arg1_Value', None))):
+            proposed = int(row['Arg1_Value'])
+            if not in_correction:
+                current_level = proposed
+            # else ignore updates while correcting
+
+        level_state[i] = current_level if current_level is not None else np.nan
+
+    # Collect SLs that actually appear
+    separation_levels_detected = sorted({int(x) for x in level_state[~np.isnan(level_state)]})
+
+    # Create SL-specific columns only for detected levels
+    for level in separation_levels_detected:
+        # Aligned-to-Display columns (existing behavior)
+        binary_df[f'Correct_SL{level} (with Display)'] = 0
+        binary_df[f'Incorrect_SL{level} (with Display)'] = 0
+        binary_df[f'Correct_Correction_SL{level} (with Display)'] = 0
+        binary_df[f'Incorrect_Correction_SL{level} (with Display)'] = 0
+        binary_df[f'Correct_Regular_SL{level} (with Display)'] = 0
+        binary_df[f'Incorrect_Regular_SL{level} (with Display)'] = 0
+        binary_df[f'Separation_Level_{level}'] = 0
+
+        # NEW: general response (aligned-to-display; either correct or incorrect)
+        binary_df[f'Response_SL{level} (with Display)'] = 0
+
+        # Event-time (not aligned) columns
+        binary_df[f'Correct_SL{level}'] = 0
+        binary_df[f'Incorrect_SL{level}'] = 0
+
+    # ---- Event-time Correct/Incorrect per SL at the actual response rows ----
+    if len(separation_levels_detected) > 0:
+        for i, row in df.iloc[:].iterrows():
+            if row['Evnt_Name'] != 'Condition Event':
+                continue
+            name = row['Item_Name']
+            lvl = level_state[i]
+            if np.isnan(lvl):
+                continue
+            L = int(lvl)
+            if name == 'Correct':
+                binary_df.at[i, f'Correct_SL{L}'] = 1
+            elif name == 'Incorrect':
+                binary_df.at[i, f'Incorrect_SL{L}'] = 1
+
+    # ---- Second pass: align responses to preceding "Display Sample" ----
+    disp_mask = (df['Evnt_Name'] == 'Condition Event') & (df['Item_Name'] == 'Display Sample')
+    display_indices = df.index[disp_mask].to_list()
+
+    for i, disp_idx in enumerate(display_indices):
+        next_disp = display_indices[i + 1] if i + 1 < len(display_indices) else len(df)
+
+        # Trial-level SL is the level at the Display Sample moment
+        trial_level = level_state[disp_idx]
+        if not np.isnan(trial_level):
+            trial_level = int(trial_level)
+            binary_df.at[disp_idx, 'Separation_Level'] = trial_level
+            binary_df.at[disp_idx, f'Separation_Level_{trial_level}'] = 1
+
+        # Track outcomes within [disp_idx, next_disp)
+        trial_has_correct = False
+        trial_has_incorrect = False
+        trial_has_correction_correct = False
+        trial_has_correction_incorrect = False
+        trial_has_regular_correct = False
+        trial_has_regular_incorrect = False
+
+        for j in range(disp_idx, next_disp):
+            r = df.iloc[j]
+            if r['Evnt_Name'] != 'Condition Event':
+                continue
+            nm = r['Item_Name']
+            if nm == 'Correct':
+                trial_has_correct = True
+                if corr_state[j]:
+                    trial_has_correction_correct = True
+                else:
+                    trial_has_regular_correct = True
+            elif nm == 'Incorrect':
+                trial_has_incorrect = True
+                if corr_state[j]:
+                    trial_has_correction_incorrect = True
+                else:
+                    trial_has_regular_incorrect = True
+
+        # Stamp aligned outputs at Display Sample
+        binary_df.at[disp_idx, 'Display Sample'] = 1
+
+        # Overall (no SL split)
+        if trial_has_correct:
+            binary_df.at[disp_idx, 'Correct (with Display)'] = 1
+        if trial_has_incorrect:
+            binary_df.at[disp_idx, 'Incorrect (with Display)'] = 1
+        if trial_has_correction_correct:
+            binary_df.at[disp_idx, 'Correct in Correction Trial (with Display)'] = 1
+        if trial_has_correction_incorrect:
+            binary_df.at[disp_idx, 'Incorrect in Correction Trial (with Display)'] = 1
+        if trial_has_regular_correct:
+            binary_df.at[disp_idx, 'Correct in Regular Trial (with Display)'] = 1
+        if trial_has_regular_incorrect:
+            binary_df.at[disp_idx, 'Incorrect in Regular Trial (with Display)'] = 1
+
+        # SL-specific (aligned to display)
+        if not np.isnan(trial_level) and int(trial_level) in separation_levels_detected:
+            L = int(trial_level)
+            if trial_has_correct:
+                binary_df.at[disp_idx, f'Correct_SL{L} (with Display)'] = 1
+            if trial_has_incorrect:
+                binary_df.at[disp_idx, f'Incorrect_SL{L} (with Display)'] = 1
+            if trial_has_correction_correct:
+                binary_df.at[disp_idx, f'Correct_Correction_SL{L} (with Display)'] = 1
+            if trial_has_correction_incorrect:
+                binary_df.at[disp_idx, f'Incorrect_Correction_SL{L} (with Display)'] = 1
+            if trial_has_regular_correct:
+                binary_df.at[disp_idx, f'Correct_Regular_SL{L} (with Display)'] = 1
+            if trial_has_regular_incorrect:
+                binary_df.at[disp_idx, f'Incorrect_Regular_SL{L} (with Display)'] = 1
+
+            # NEW: general response if either correct or incorrect occurred
+            if trial_has_correct or trial_has_incorrect:
+                binary_df.at[disp_idx, f'Response_SL{L} (with Display)'] = 1
+
+    return binary_df, separation_levels_detected
+
+
+# -----------------------------
+# File IO helpers
+# -----------------------------
+def read_abet_csv_with_header_detection(input_path):
+    """Replicates your header detection: finds 'Evnt_Time' line and extracts metadata."""
+    with open(input_path, 'r', encoding='utf-8') as f:
+        lines = f.readlines()
+
+    data_start_index = None
+    animal_id = None
+    date_time = None
+
+    for i, line in enumerate(lines):
+        if "Evnt_Time" in line:
+            data_start_index = i
+            break
+        elif "Animal ID" in line:
+            parts = line.strip().split(",")
+            if len(parts) > 1:
+                animal_id = parts[1].strip()
+        elif "Date/Time" in line:
+            parts = line.strip().split(",")
+            if len(parts) > 1:
+                date_time = parts[1].strip()
+
+    if data_start_index is None:
+        raise ValueError("'Evnt_Time' header not found.")
+
+    df = pd.read_csv(input_path, skiprows=data_start_index, encoding='utf-8')
+    return df, animal_id, date_time
+
+
+def safe_output_name(animal_id, date_time, fallback):
+    if animal_id and date_time:
+        safe_dt = re.sub(r'[: /]', '_', str(date_time))
+        return f"{animal_id}_{safe_dt}.csv"
+    return f"Binary_{fallback}"
+
+
+# -----------------------------
+# Batch driver (unchanged flow)
+# -----------------------------
+def generate_binary_files(input_folder, output_folder, filename_prefix="UPDATE YOUR PREFIX NAME"):
+    """Process TUNL files with separation-level performance tracking."""
+    input_folder = os.path.normpath(input_folder)
+    output_folder = os.path.normpath(output_folder)
+    os.makedirs(output_folder, exist_ok=True)
+
+    for file in os.listdir(input_folder):
+        if file.startswith(filename_prefix) and file.endswith(".csv"):
+            input_path = os.path.join(input_folder, file)
+            try:
+                df, animal_id, date_time = read_abet_csv_with_header_detection(input_path)
+
+                # Apply event detection
+                binary_df, separation_levels_detected = apply_formulas(df)
+
+                # Output filename
+                out_name = safe_output_name(animal_id, date_time, file)
+                output_path = os.path.join(output_folder, out_name)
+                binary_df.to_csv(output_path, index=False)
+
+                # Summary
+                display_samples = int(binary_df['Display Sample'].sum())
+                ttl_count = int(binary_df['TTL'].sum())
+
+                correct_overall = int(binary_df['Correct (with Display)'].sum())
+                incorrect_overall = int(binary_df['Incorrect (with Display)'].sum())
+                correct_corr_overall = int(binary_df['Correct in Correction Trial (with Display)'].sum())
+                incorrect_corr_overall = int(binary_df['Incorrect in Correction Trial (with Display)'].sum())
+                correct_reg_overall = int(binary_df['Correct in Regular Trial (with Display)'].sum())
+                incorrect_reg_overall = int(binary_df['Incorrect in Regular Trial (with Display)'].sum())
+
+                print(f"Successfully processed: {file} -> {out_name}")
+                print(f"Display Samples: {display_samples}, TTL events: {ttl_count}")
+                print("OVERALL PERFORMANCE:")
+                print(f"  Total: {correct_overall} correct, {incorrect_overall} incorrect")
+                print(f"  Regular: {correct_reg_overall} correct, {incorrect_reg_overall} incorrect")
+                print(f"  Correction: {correct_corr_overall} correct, {incorrect_corr_overall} incorrect")
+
+                for level in separation_levels_detected:
+                    sl_trials = int(binary_df.get(f'Separation_Level_{level}', pd.Series()).sum())
+                    correct_sl = int(binary_df.get(f'Correct_SL{level} (with Display)', pd.Series()).sum())
+                    incorrect_sl = int(binary_df.get(f'Incorrect_SL{level} (with Display)', pd.Series()).sum())
+                    correct_corr_sl = int(binary_df.get(f'Correct_Correction_SL{level} (with Display)', pd.Series()).sum())
+                    incorrect_corr_sl = int(binary_df.get(f'Incorrect_Correction_SL{level} (with Display)', pd.Series()).sum())
+                    correct_reg_sl = int(binary_df.get(f'Correct_Regular_SL{level} (with Display)', pd.Series()).sum())
+                    incorrect_reg_sl = int(binary_df.get(f'Incorrect_Regular_SL{level} (with Display)', pd.Series()).sum())
+
+                    print(f"SEPARATION LEVEL {level}: {sl_trials} trials")
+                    print(f"  Total: {correct_sl} correct, {incorrect_sl} incorrect")
+                    print(f"  Regular: {correct_reg_sl} correct, {incorrect_reg_sl} incorrect")
+                    print(f"  Correction: {correct_corr_sl} correct, {incorrect_corr_sl} incorrect")
+                print("---")
+
+            except Exception as e:
+                print(f"Error processing file {file}: {str(e)}")
+                continue
+
+
+# -----------------------------
+# Main
+# -----------------------------
+if __name__ == "__main__":
+    # <<< UPDATE THESE PATHS BEFORE RUNNING >>>
+    input_path = "ADD YOUR FOLDER PATH HERE"
+    output_path = "ADD YOUR FOLDER PATH HERE"
+
+    generate_binary_files(
+        input_folder=input_path,
+        output_folder=output_path,
+        filename_prefix="DESKTOP"  # keep as in your environment
+    )
